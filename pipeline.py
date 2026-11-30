@@ -6,7 +6,7 @@ own:
     1. imports + constants + configuration
     2. structured JSON audit log
     3. Gemini client
-    4. GCS object processing
+    4. GCS object processing (including PDF text extraction)
     5. pipeline orchestration
     6. CLI entry point
 
@@ -16,7 +16,6 @@ per outcome: `info` when it succeeds, `error` when it fails (plus `warning` and
 Cloud Logging can parse it when the job runs on Cloud Run.
 """
 
-import argparse
 import json
 import logging
 import os
@@ -36,12 +35,25 @@ load_dotenv()
 
 # This is where you define what "cleaning" means for your scrape data
 SYSTEM_PROMPT = """
-You are a data cleaning assistant. The user will give you raw scraped text from a website crawler.
-Your job is to extract the source URL as it is at top and ONLY the main content — the actual information in the center of the page. And if you found the pdf links, try to extract the text from it and store in same file name with _pdf. The data should be useful to ingest in the RAG system.
-Exclude .md files, no need to process them.
-Remove: navigation menus, headers, footers, ads, breadcrumbs, repeated links, boilerplate text.
-Keep: article body, descriptions, main text, factual content.
-Return ONLY the cleaned text, nothing else. No explanations, no preamble.
+You are a data cleansing assistant for a Retrieval-Augmented Generation (RAG) corpus.
+
+The input is raw text scraped from a web page, or text already extracted from a PDF. PDF text
+often contains layout artifacts: hard line breaks mid-sentence, hyphenated words split across
+lines, running headers/footers, page numbers, and OCR noise. Repair those artifacts while
+cleaning.
+
+Your job:
+1. If the input starts with a source URL line, keep that URL exactly as written on its own line at the top.
+2. Keep ONLY the main content: the actual information from the center of the page or document.
+3. Remove: navigation menus, headers, footers, cookie banners, ads, breadcrumbs, repeated links,
+   sidebars, boilerplate, page numbers, running headers/footers, and scanner/OCR noise.
+4. Preserve factual content verbatim: do not summarise, translate, invent, or add commentary.
+5. Fix extraction artifacts: join words hyphenated across line breaks, collapse broken sentences,
+   normalise whitespace, and keep headings, lists, and tables readable (use simple pipe tables
+   for tabular data).
+6. The result must be plain text or simple Markdown that is safe to chunk and embed in a RAG system.
+
+Return ONLY the cleaned content, nothing else. No explanations, no preamble, no code fences.
 """
 
 
@@ -58,6 +70,36 @@ MODEL = os.getenv("GEMINI_MODEL", "")
 INPUT_BUCKET = os.getenv("GCS_INPUT_BUCKET", "pmu-admission-rag-ingestion-input")
 OUTPUT_BUCKET = os.getenv("GCS_OUTPUT_BUCKET", "pmu-admission-rag-ingestion-output")
 LOG_LEVEL = parse_log_level(os.getenv("LOG_LEVEL"))
+
+# PDF extraction strategy:
+#   hybrid    -> try PyMuPDF's text layer first; fall back to Gemini multimodal for scanned PDFs
+#   pymupdf   -> text layer only (fast/cheap, but scanned PDFs produce no text)
+#   multimodal-> always let Gemini read the PDF (best for scans/tables, slower and billable)
+PDF_EXTRACTION_MODE = os.getenv("PDF_EXTRACTION_MODE", "hybrid").strip().lower()
+PDF_EXTRACTION_MODES = {"hybrid", "pymupdf", "multimodal"}
+# A real text layer normally yields well over this many characters per page. Below it the PDF is
+# treated as scanned/image-only and handed to Gemini.
+PDF_MIN_CHARS_PER_PAGE = 40
+# Keep small PDFs inline (single request). Larger ones are referenced by their gs:// URI so the
+# model reads them from Cloud Storage without a second upload.
+PDF_INLINE_LIMIT_BYTES = 15 * 1024 * 1024
+# Highest visual resolution for PDF pages improves OCR and small-print/table recognition.
+PDF_MEDIA_RESOLUTION = "MEDIA_RESOLUTION_HIGH"
+
+PDF_TRANSCRIPTION_PROMPT = """
+You are an OCR and document transcription engine. Transcribe ALL text from this PDF exactly.
+
+Rules:
+- Preserve the original language; do not translate.
+- Read pages in order and keep the natural reading order.
+- Keep headings, paragraphs, lists, footnotes, and table content.
+- Render tables as simple pipe-separated rows, one row per line.
+- Include captions and labels that carry meaning.
+- Ignore repeated running headers/footers, page numbers, watermarks, and scanner noise.
+- Do not summarise, explain, or add commentary.
+
+Return ONLY the transcribed text, nothing else.
+"""
 SEVERITY_BY_LEVEL = {
     logging.DEBUG:    "DEBUG",
     logging.INFO:     "INFO",
@@ -83,8 +125,15 @@ def validate_settings(audit: "AuditLog") -> bool:
     if missing:
         audit.error(f"Configuration invalid: missing environment variables {', '.join(missing)} (check .env)")
         return False
+    if PDF_EXTRACTION_MODE not in PDF_EXTRACTION_MODES:
+        audit.error(
+            f"Configuration invalid: PDF_EXTRACTION_MODE='{PDF_EXTRACTION_MODE}' "
+            f"(expected one of {', '.join(sorted(PDF_EXTRACTION_MODES))})"
+        )
+        return False
     audit.info(
-        f"Configuration loaded (project={PROJECT_ID}, location={LOCATION}, model={MODEL})"
+        f"Configuration loaded (project={PROJECT_ID}, location={LOCATION}, model={MODEL}, "
+        f"pdf_extraction_mode={PDF_EXTRACTION_MODE})"
     )
     return True
 
@@ -175,25 +224,19 @@ def clean_text(client: genai.Client, audit: AuditLog, file_name: str, raw_text: 
         raise
 
 
-def discover_gcs_files(audit: AuditLog, force_reprocess: bool = False) -> tuple[storage.Bucket, storage.Bucket, list[str]]:
-    """List input objects and return only objects absent from the output bucket."""
+def discover_gcs_files(audit: AuditLog) -> tuple[storage.Bucket, storage.Bucket, list[str]]:
+    """List input objects and return only non-Markdown objects absent from the output bucket."""
     try:
         storage_client = storage.Client(project=PROJECT_ID)
         input_bucket = storage_client.bucket(INPUT_BUCKET)
         output_bucket = storage_client.bucket(OUTPUT_BUCKET)
 
-        if force_reprocess:
-            audit.warning("force-reprocess enabled: deleting all output bucket files")
-            blobs_to_delete = list(storage_client.list_blobs(output_bucket))
-            for blob in blobs_to_delete:
-                blob.delete()
-            audit.warning(f"Deleted {len(blobs_to_delete)} files from output bucket '{OUTPUT_BUCKET}'")
-            output_names = set()  # Empty set → all input files become pending
-
-        input_names = sorted(
+        all_input_names = sorted(
             blob.name for blob in storage_client.list_blobs(input_bucket)
             if not blob.name.endswith("/")
         )
+        input_names = [name for name in all_input_names if not name.lower().endswith(".md")]
+        skipped_md = [name for name in all_input_names if name.lower().endswith(".md")]
         output_names = {
             blob.name for blob in storage_client.list_blobs(output_bucket)
             if not blob.name.endswith("/")
@@ -205,20 +248,150 @@ def discover_gcs_files(audit: AuditLog, force_reprocess: bool = False) -> tuple[
         )
         raise
 
+    if skipped_md:
+        audit.info(
+            f"Skipped {len(skipped_md)} Markdown file(s) in input bucket '{INPUT_BUCKET}'"
+        )
+        for name in skipped_md:
+            audit.debug(f"Skipped Markdown file '{name}'")
+
     pending = [name for name in input_names if name not in output_names]
     audit.info(
-        f"Compared GCS buckets (input_files={len(input_names)}, output_files={len(output_names)}, "
-        f"pending_files={len(pending)}, input_bucket='{INPUT_BUCKET}', "
-        f"output_bucket='{OUTPUT_BUCKET}')"
+        f"Compared GCS buckets (input_files={len(input_names)}, skipped_md={len(skipped_md)}, "
+        f"output_files={len(output_names)}, pending_files={len(pending)}, "
+        f"input_bucket='{INPUT_BUCKET}', output_bucket='{OUTPUT_BUCKET}')"
     )
     if not input_names:
-        audit.warning(f"No raw files found in input bucket '{INPUT_BUCKET}'")
+        audit.warning(f"No processable raw files found in input bucket '{INPUT_BUCKET}'")
     elif not pending:
         audit.info("No new files require cleansing")
     else:
         for name in pending:
             audit.info(f"Queued file '{name}' for cleansing")
     return input_bucket, output_bucket, pending
+
+
+def extract_text_with_pymupdf(
+    pdf_bytes: bytes, file_name: str, audit: AuditLog
+) -> tuple[str, int]:
+    """Sub-logic: read the embedded text layer of a PDF with PyMuPDF."""
+    try:
+        import pymupdf as fitz  # current package name
+    except ImportError:
+        try:
+            import fitz  # older PyMuPDF releases
+        except ImportError as exc:
+            raise RuntimeError(
+                "pymupdf is not installed (add 'pymupdf' to requirements.txt)"
+            ) from exc
+
+    doc = None
+    try:
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        pages = doc.page_count
+        text = "\n".join(page.get_text("text", sort=True) for page in doc)
+        audit.debug(f"PyMuPDF read {pages} pages / {len(text)} chars from '{file_name}'")
+        return text, pages
+    except Exception as exc:
+        raise RuntimeError(
+            f"PyMuPDF could not read PDF '{file_name}': {type(exc).__name__}: {exc}"
+        ) from exc
+    finally:
+        if doc is not None:
+            doc.close()
+
+
+def extract_text_with_multimodal(
+    client: genai.Client,
+    audit: AuditLog,
+    file_name: str,
+    pdf_bytes: bytes,
+    gcs_uri: str,
+) -> str:
+    """Sub-logic: let the multimodal model transcribe a PDF (works for scans and tables)."""
+    try:
+        if len(pdf_bytes) <= PDF_INLINE_LIMIT_BYTES:
+            pdf_part = types.Part.from_bytes(
+                data=pdf_bytes,
+                mime_type="application/pdf",
+                media_resolution=PDF_MEDIA_RESOLUTION,
+            )
+            source = f"inline bytes ({len(pdf_bytes)} bytes)"
+        else:
+            pdf_part = types.Part.from_uri(
+                file_uri=gcs_uri,
+                mime_type="application/pdf",
+                media_resolution=PDF_MEDIA_RESOLUTION,
+            )
+            source = gcs_uri
+
+        audit.debug(f"Sending PDF '{file_name}' to {MODEL} for transcription ({source})")
+        response = client.models.generate_content(
+            model=MODEL,
+            contents=[PDF_TRANSCRIPTION_PROMPT, pdf_part],
+            config=types.GenerateContentConfig(
+                # Transcription is a perception task, not a reasoning task.
+                thinking_config=types.ThinkingConfig(thinking_level="LOW"),
+            ),
+        )
+        text = response.text
+        if not text or not text.strip():
+            raise ValueError("the model returned no text for the PDF")
+        audit.info(f"Transcribed {len(text)} chars from PDF '{file_name}' with {MODEL} ({source})")
+        return text
+    except Exception as exc:
+        audit.failure(f"Failed to transcribe PDF '{file_name}' with {MODEL}", exc)
+        raise
+
+
+def extract_pdf_text(
+    client: genai.Client,
+    audit: AuditLog,
+    file_name: str,
+    pdf_bytes: bytes,
+    gcs_uri: str,
+) -> str:
+    """Sub-logic: choose the best PDF extractor and fall back when the text layer is missing."""
+    if PDF_EXTRACTION_MODE == "multimodal":
+        return extract_text_with_multimodal(client, audit, file_name, pdf_bytes, gcs_uri)
+
+    if PDF_EXTRACTION_MODE == "pymupdf":
+        text, pages = extract_text_with_pymupdf(pdf_bytes, file_name, audit)
+        if not text.strip():
+            raise ValueError(
+                f"PDF '{file_name}' has no extractable text layer; set PDF_EXTRACTION_MODE=hybrid "
+                "or multimodal to read scanned PDFs"
+            )
+        audit.info(f"Extracted {len(text.strip())} chars from PDF '{file_name}' with PyMuPDF ({pages} pages)")
+        return text
+
+    # hybrid (default): PyMuPDF is exact and free, so use it when the PDF has a real text layer.
+    try:
+        text, pages = extract_text_with_pymupdf(pdf_bytes, file_name, audit)
+    except Exception as exc:
+        audit.warning(
+            f"PyMuPDF could not parse PDF '{file_name}' ({type(exc).__name__}: {exc}); "
+            f"falling back to {MODEL}"
+        )
+        text, pages = "", 0
+
+    stripped = text.strip()
+    chars_per_page = len(stripped) / pages if pages else 0
+    if stripped and chars_per_page >= PDF_MIN_CHARS_PER_PAGE:
+        audit.info(
+            f"Extracted {len(stripped)} chars from PDF '{file_name}' with PyMuPDF "
+            f"({pages} pages, {chars_per_page:.0f} chars/page)"
+        )
+        return text
+
+    if pages and stripped:
+        reason = f"has only {chars_per_page:.0f} chars/page (likely a scan or image-only PDF)"
+    elif pages:
+        reason = "has no text layer (scanned or image-only PDF)"
+    else:
+        reason = "could not be parsed locally"
+    audit.warning(f"PDF '{file_name}' {reason}; falling back to {MODEL} multimodal extraction")
+    return extract_text_with_multimodal(client, audit, file_name, pdf_bytes, gcs_uri)
 
 
 def process_gcs_file(
@@ -231,7 +404,18 @@ def process_gcs_file(
     """Download, cleanse, and upload one GCS object using the same object name."""
     started = time.perf_counter()
     try:
-        raw_text = input_bucket.blob(file_name).download_as_text(encoding="utf-8")
+        blob = input_bucket.blob(file_name)
+        if file_name.lower().endswith(".pdf"):
+            pdf_bytes = blob.download_as_bytes()
+            raw_text = extract_pdf_text(
+                client,
+                audit,
+                file_name,
+                pdf_bytes,
+                f"gs://{INPUT_BUCKET}/{file_name}",
+            )
+        else:
+            raw_text = blob.download_as_text(encoding="utf-8")
         cleaned = clean_text(client, audit, file_name, raw_text)
         output_bucket.blob(file_name).upload_from_string(
             cleaned, content_type="text/plain; charset=utf-8"
@@ -251,7 +435,7 @@ def process_gcs_file(
 # --- 5. PIPELINE ORCHESTRATION ---
 
 
-def run_pipeline(audit: AuditLog, force_reprocess: bool = False) -> int:
+def run_pipeline(audit: AuditLog) -> int:
     """Sub-logic: drive the whole run and return the process exit code."""
     started = time.perf_counter()
     audit.info(
@@ -261,7 +445,7 @@ def run_pipeline(audit: AuditLog, force_reprocess: bool = False) -> int:
 
     try:
         client = create_client(audit)
-        input_bucket, output_bucket, raw_files = discover_gcs_files(audit, force_reprocess)
+        input_bucket, output_bucket, raw_files = discover_gcs_files(audit)
     except Exception:
         audit.error("Pipeline aborted before processing any file")
         return 1
@@ -285,17 +469,7 @@ def run_pipeline(audit: AuditLog, force_reprocess: bool = False) -> int:
 # --- 6. CLI ENTRY POINT ---
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Clean scraped text files and audit every step.")
-
-    #for testing purpose only
-    parser.add_argument(
-    "--force-reprocess",
-    action="store_true",
-    help="Delete all output bucket files before running (testing only)"
-    )
-    args = parser.parse_args(argv)
-
+def main() -> int:
     session_id = uuid.uuid4().hex
 
     audit = AuditLog(session_id)
@@ -312,7 +486,7 @@ def main(argv: list[str] | None = None) -> int:
         f"GCS storage ready (input='gs://{INPUT_BUCKET}', output='gs://{OUTPUT_BUCKET}')"
     )
 
-    return run_pipeline(audit, force_reprocess=args.force_reprocess)
+    return run_pipeline(audit)
 
 
 if __name__ == "__main__":
