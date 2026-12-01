@@ -267,21 +267,132 @@ def clean_text(client: genai.Client, audit: AuditLog, file_name: str, raw_text: 
         raise
 
 
-def discover_gcs_files(audit: AuditLog) -> tuple[storage.Bucket, storage.Bucket, list[str]]:
-    """List input objects and return only non-Markdown objects absent from the output bucket."""
+def is_master_urls(file_name: str) -> bool:
+    """True for a crawler master_urls.json file (copied verbatim, never cleansed)."""
+    return file_name.rsplit("/", 1)[-1].lower() == "master_urls.json"
+
+
+def add_source_url(cleaned: str, url: str) -> str:
+    """Put the PDF's source URL on the first line without duplicating an existing one."""
+    body = cleaned.lstrip()
+    first_line, separator, rest = body.partition("\n")
+    if first_line.strip().lower().startswith("source:"):
+        return f"Source: {url}\n{rest}" if separator else f"Source: {url}"
+    return f"Source: {url}\n\n{body}"
+
+
+def resolve_pdf_path(
+    base: str,
+    relative_path: str,
+    input_name_set: set[str],
+    input_names: list[str],
+) -> str | None:
+    """Resolve a master_urls.json relative PDF path to its real input object name."""
+    relative_path = relative_path.replace("\\", "/").lstrip("/")
+    parts = relative_path.split("/")
+
+    # Crawler output sometimes includes one extra leading folder (e.g. "academics/").
+    for index in range(len(parts)):
+        suffix = "/".join(parts[index:])
+        candidate = f"{base}{suffix}" if base else suffix
+        if candidate in input_name_set:
+            return candidate
+
+    # Last resort: unique suffix match inside the same crawl directory.
+    for index in range(len(parts)):
+        suffix = "/".join(parts[index:])
+        matches = [
+            name
+            for name in input_names
+            if name.startswith(base) and name.endswith(f"/{suffix}")
+        ]
+        if len(matches) == 1:
+            return matches[0]
+    return None
+
+
+def build_pdf_url_map(
+    input_bucket: storage.Bucket,
+    input_names: list[str],
+    audit: AuditLog,
+) -> dict[str, str]:
+    """Map input PDF object paths to their original URLs using master_urls.json."""
+    pdf_urls: dict[str, str] = {}
+    master_files = [name for name in input_names if is_master_urls(name)]
+    if not master_files:
+        audit.warning("No master_urls.json found; PDF outputs will not contain a source URL")
+        return pdf_urls
+
+    input_name_set = set(input_names)
+    unresolved = 0
+    for master_name in master_files:
+        try:
+            data = json.loads(
+                input_bucket.blob(master_name).download_as_text(encoding="utf-8")
+            )
+        except Exception as exc:
+            audit.failure(f"Failed to read PDF URL map from '{master_name}'", exc)
+            continue
+
+        entries = data.get("urls", []) if isinstance(data, dict) else data
+        if not isinstance(entries, list):
+            audit.warning(f"Skipping '{master_name}': 'urls' is not a list")
+            continue
+
+        base = f"{master_name.rsplit('/', 1)[0]}/" if "/" in master_name else ""
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("type") != "pdf":
+                continue
+            url = entry.get("url")
+            relative_path = (entry.get("files") or {}).get("pdf")
+            if not url or not relative_path:
+                continue
+            resolved = resolve_pdf_path(
+                base, str(relative_path), input_name_set, input_names
+            )
+            if resolved is None:
+                unresolved += 1
+                audit.warning(
+                    f"Could not resolve PDF path '{relative_path}' from '{master_name}'"
+                )
+                continue
+            previous = pdf_urls.get(resolved)
+            if previous and previous != url:
+                audit.warning(
+                    f"PDF '{resolved}' has conflicting URLs in master_urls.json; "
+                    f"using '{url}'"
+                )
+            pdf_urls[resolved] = url
+
+    audit.info(
+        f"Mapped {len(pdf_urls)} PDF file(s) to source URLs from "
+        f"{len(master_files)} master_urls.json file(s)"
+    )
+    if unresolved:
+        audit.warning(f"Could not map {unresolved} PDF file(s) in master_urls.json")
+    return pdf_urls
+
+
+def discover_gcs_files(
+    audit: AuditLog,
+) -> tuple[storage.Bucket, storage.Bucket, list[str], dict[str, str]]:
+    """List input objects, skip Markdown, and return files needing processing plus PDF URLs."""
     try:
         storage_client = storage.Client(project=PROJECT_ID)
         input_bucket = storage_client.bucket(INPUT_BUCKET)
         output_bucket = storage_client.bucket(OUTPUT_BUCKET)
 
-        all_input_names = sorted(
-            blob.name for blob in storage_client.list_blobs(input_bucket)
+        input_blobs_by_name = {
+            blob.name: blob
+            for blob in storage_client.list_blobs(input_bucket)
             if not blob.name.endswith("/")
-        )
+        }
+        all_input_names = sorted(input_blobs_by_name)
         input_names = [name for name in all_input_names if not name.lower().endswith(".md")]
         skipped_md = [name for name in all_input_names if name.lower().endswith(".md")]
-        output_names = {
-            blob.name for blob in storage_client.list_blobs(output_bucket)
+        output_blobs_by_name = {
+            blob.name: blob
+            for blob in storage_client.list_blobs(output_bucket)
             if not blob.name.endswith("/")
         }
     except Exception as exc:
@@ -298,20 +409,35 @@ def discover_gcs_files(audit: AuditLog) -> tuple[storage.Bucket, storage.Bucket,
         for name in skipped_md:
             audit.debug(f"Skipped Markdown file '{name}'")
 
-    pending = [name for name in input_names if name not in output_names]
+    pdf_urls = build_pdf_url_map(input_bucket, input_names, audit)
+    pending = []
+    for name in input_names:
+        output_blob = output_blobs_by_name.get(name)
+        if output_blob is None:
+            pending.append(name)
+        elif is_master_urls(name):
+            # master_urls.json must be an exact copy; refresh it if the source changed.
+            if input_blobs_by_name[name].md5_hash != output_blob.md5_hash:
+                pending.append(name)
+        elif name.lower().endswith(".pdf"):
+            # Re-queue PDFs whose output was created before the source URL was added.
+            source_url = pdf_urls.get(name)
+            if source_url and (output_blob.metadata or {}).get("source_url") != source_url:
+                pending.append(name)
+
     audit.info(
         f"Compared GCS buckets (input_files={len(input_names)}, skipped_md={len(skipped_md)}, "
-        f"output_files={len(output_names)}, pending_files={len(pending)}, "
+        f"output_files={len(output_blobs_by_name)}, pending_files={len(pending)}, "
         f"input_bucket='{INPUT_BUCKET}', output_bucket='{OUTPUT_BUCKET}')"
     )
     if not input_names:
         audit.warning(f"No processable raw files found in input bucket '{INPUT_BUCKET}'")
     elif not pending:
-        audit.info("No new files require cleansing")
+        audit.info("No new files require processing")
     else:
         for name in pending:
-            audit.info(f"Queued file '{name}' for cleansing")
-    return input_bucket, output_bucket, pending
+            audit.info(f"Queued file '{name}' for processing")
+    return input_bucket, output_bucket, pending, pdf_urls
 
 
 def extract_text_with_pymupdf(
@@ -448,12 +574,25 @@ def process_gcs_file(
     input_bucket: storage.Bucket,
     output_bucket: storage.Bucket,
     file_name: str,
+    pdf_urls: dict[str, str],
 ) -> str:
-    """Download, cleanse, and upload one GCS object using the same object name."""
+    """Download, cleanse, and upload one GCS object."""
     started = time.perf_counter()
     try:
         blob = input_bucket.blob(file_name)
-        if file_name.lower().endswith(".pdf"):
+
+        # master_urls.json is source metadata: copy it byte-for-byte.
+        if is_master_urls(file_name):
+            input_bucket.copy_blob(blob, output_bucket, file_name)
+            duration = time.perf_counter() - started
+            audit.info(
+                f"Copied master index unchanged from gs://{INPUT_BUCKET}/{file_name} "
+                f"to gs://{OUTPUT_BUCKET}/{file_name} in {duration:.2f}s"
+            )
+            return "processed"
+
+        is_pdf = file_name.lower().endswith(".pdf")
+        if is_pdf:
             pdf_bytes = blob.download_as_bytes()
             pdf_text, already_cleaned = extract_pdf_text(
                 client,
@@ -466,7 +605,22 @@ def process_gcs_file(
         else:
             raw_text = blob.download_as_text(encoding="utf-8")
             cleaned = clean_text(client, audit, file_name, raw_text)
-        output_bucket.blob(file_name).upload_from_string(
+
+        metadata = None
+        if is_pdf:
+            source_url = pdf_urls.get(file_name)
+            if source_url:
+                cleaned = add_source_url(cleaned, source_url)
+                metadata = {"source_url": source_url}
+            else:
+                audit.warning(
+                    f"No source URL found for PDF '{file_name}' in master_urls.json"
+                )
+
+        output_blob = output_bucket.blob(file_name)
+        if metadata:
+            output_blob.metadata = metadata
+        output_blob.upload_from_string(
             cleaned, content_type="text/plain; charset=utf-8"
         )
     except Exception as exc:
@@ -494,7 +648,7 @@ def run_pipeline(audit: AuditLog) -> int:
 
     try:
         client = create_client(audit)
-        input_bucket, output_bucket, raw_files = discover_gcs_files(audit)
+        input_bucket, output_bucket, raw_files, pdf_urls = discover_gcs_files(audit)
     except Exception:
         audit.error("Pipeline aborted before processing any file")
         return 1
@@ -506,7 +660,13 @@ def run_pipeline(audit: AuditLog) -> int:
         with ThreadPoolExecutor(max_workers=workers) as executor:
             futures = {
                 executor.submit(
-                    process_gcs_file, client, audit, input_bucket, output_bucket, raw_file
+                    process_gcs_file,
+                    client,
+                    audit,
+                    input_bucket,
+                    output_bucket,
+                    raw_file,
+                    pdf_urls,
                 ): raw_file
                 for raw_file in raw_files
             }
