@@ -23,6 +23,7 @@ import sys
 import time
 import traceback
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
 from dotenv import load_dotenv
@@ -63,6 +64,15 @@ def parse_log_level(raw: str | None) -> int:
     return level if isinstance(level, int) else logging.INFO
 
 
+def parse_positive_int(raw: str | None, default: int) -> int:
+    """Parse a positive integer setting, falling back to the default when invalid."""
+    try:
+        value = int((raw or "").strip())
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
 # Configuration is read once, straight from the environment / .env file.
 PROJECT_ID = os.getenv("GOOGLE_CLOUD_PROJECT", "")
 LOCATION = os.getenv("GOOGLE_CLOUD_LOCATION", "")
@@ -70,6 +80,17 @@ MODEL = os.getenv("GEMINI_MODEL", "")
 INPUT_BUCKET = os.getenv("GCS_INPUT_BUCKET", "pmu-admission-rag-ingestion-input")
 OUTPUT_BUCKET = os.getenv("GCS_OUTPUT_BUCKET", "pmu-admission-rag-ingestion-output")
 LOG_LEVEL = parse_log_level(os.getenv("LOG_LEVEL"))
+
+# Files are independent, so process several at once to hide network/model latency.
+MAX_WORKERS = parse_positive_int(os.getenv("MAX_WORKERS"), 8)
+
+# Model thinking budget. gemini-4-hydrogen does not support MINIMAL, so LOW is the fastest
+# valid setting for cleaning. Raise it if quality drops.
+CLEANING_THINKING_LEVEL = os.getenv("CLEANING_THINKING_LEVEL", "LOW").strip().upper()
+# PDF OCR benefits from a little more thinking, but still much less than full reasoning.
+PDF_THINKING_LEVEL = os.getenv("PDF_THINKING_LEVEL", "LOW").strip().upper()
+# gemini-4-hydrogen rejects MINIMAL, so LOW is the fastest valid level.
+THINKING_LEVELS = {"LOW", "MEDIUM", "HIGH", "XHIGH"}
 
 # PDF extraction strategy:
 #   hybrid    -> try PyMuPDF's text layer first; fall back to Gemini multimodal for scanned PDFs
@@ -86,19 +107,25 @@ PDF_INLINE_LIMIT_BYTES = 15 * 1024 * 1024
 # Highest visual resolution for PDF pages improves OCR and small-print/table recognition.
 PDF_MEDIA_RESOLUTION = "MEDIA_RESOLUTION_HIGH"
 
-PDF_TRANSCRIPTION_PROMPT = """
-You are an OCR and document transcription engine. Transcribe ALL text from this PDF exactly.
+PDF_MULTIMODAL_PROMPT = """
+You are an OCR and data-cleansing engine for a Retrieval-Augmented Generation (RAG) corpus.
+Read this PDF and do transcription and cleansing in one pass.
 
-Rules:
+Transcription:
 - Preserve the original language; do not translate.
 - Read pages in order and keep the natural reading order.
-- Keep headings, paragraphs, lists, footnotes, and table content.
+- Keep headings, paragraphs, lists, footnotes, captions, and table content.
 - Render tables as simple pipe-separated rows, one row per line.
-- Include captions and labels that carry meaning.
-- Ignore repeated running headers/footers, page numbers, watermarks, and scanner noise.
-- Do not summarise, explain, or add commentary.
 
-Return ONLY the transcribed text, nothing else.
+Cleansing:
+- Keep ONLY the main content of the document.
+- Remove repeated running headers/footers, page numbers, watermarks, navigation/boilerplate,
+  scanner noise, and other non-content text.
+- Fix extraction artifacts: join words hyphenated across line breaks, collapse broken sentences,
+  normalise whitespace, and keep headings and lists readable.
+- Preserve factual content verbatim: do not summarise, translate, invent, or add commentary.
+
+Return ONLY the cleansed text, nothing else. No explanations, no preamble, no code fences.
 """
 SEVERITY_BY_LEVEL = {
     logging.DEBUG:    "DEBUG",
@@ -131,9 +158,25 @@ def validate_settings(audit: "AuditLog") -> bool:
             f"(expected one of {', '.join(sorted(PDF_EXTRACTION_MODES))})"
         )
         return False
+    invalid_levels = [
+        f"{name}='{value}'"
+        for name, value in (
+            ("CLEANING_THINKING_LEVEL", CLEANING_THINKING_LEVEL),
+            ("PDF_THINKING_LEVEL", PDF_THINKING_LEVEL),
+        )
+        if value not in THINKING_LEVELS
+    ]
+    if invalid_levels:
+        audit.error(
+            f"Configuration invalid: {', '.join(invalid_levels)} "
+            f"(expected one of {', '.join(sorted(THINKING_LEVELS))})"
+        )
+        return False
     audit.info(
         f"Configuration loaded (project={PROJECT_ID}, location={LOCATION}, model={MODEL}, "
-        f"pdf_extraction_mode={PDF_EXTRACTION_MODE})"
+        f"pdf_extraction_mode={PDF_EXTRACTION_MODE}, max_workers={MAX_WORKERS}, "
+        f"cleaning_thinking_level={CLEANING_THINKING_LEVEL}, "
+        f"pdf_thinking_level={PDF_THINKING_LEVEL})"
     )
     return True
 
@@ -212,7 +255,7 @@ def clean_text(client: genai.Client, audit: AuditLog, file_name: str, raw_text: 
             model=MODEL,
             contents=f"{SYSTEM_PROMPT}\n\n--- RAW TEXT ---\n{raw_text}",
             config=types.GenerateContentConfig(
-                thinking_config=types.ThinkingConfig(thinking_level="LOW"),  # LOW is faster/cheaper for cleaning
+                thinking_config=types.ThinkingConfig(thinking_level=CLEANING_THINKING_LEVEL),
             ),
         )
         cleaned = response.text
@@ -301,14 +344,14 @@ def extract_text_with_pymupdf(
             doc.close()
 
 
-def extract_text_with_multimodal(
+def clean_pdf_with_multimodal(
     client: genai.Client,
     audit: AuditLog,
     file_name: str,
     pdf_bytes: bytes,
     gcs_uri: str,
 ) -> str:
-    """Sub-logic: let the multimodal model transcribe a PDF (works for scans and tables)."""
+    """Sub-logic: transcribe AND cleanse a PDF in one model call (works for scans and tables)."""
     try:
         if len(pdf_bytes) <= PDF_INLINE_LIMIT_BYTES:
             pdf_part = types.Part.from_bytes(
@@ -325,22 +368,23 @@ def extract_text_with_multimodal(
             )
             source = gcs_uri
 
-        audit.debug(f"Sending PDF '{file_name}' to {MODEL} for transcription ({source})")
+        audit.debug(f"Sending PDF '{file_name}' to {MODEL} for OCR + cleansing ({source})")
         response = client.models.generate_content(
             model=MODEL,
-            contents=[PDF_TRANSCRIPTION_PROMPT, pdf_part],
+            contents=[PDF_MULTIMODAL_PROMPT, pdf_part],
             config=types.GenerateContentConfig(
-                # Transcription is a perception task, not a reasoning task.
-                thinking_config=types.ThinkingConfig(thinking_level="LOW"),
+                thinking_config=types.ThinkingConfig(thinking_level=PDF_THINKING_LEVEL),
             ),
         )
         text = response.text
         if not text or not text.strip():
             raise ValueError("the model returned no text for the PDF")
-        audit.info(f"Transcribed {len(text)} chars from PDF '{file_name}' with {MODEL} ({source})")
+        audit.info(
+            f"Cleansed {len(text)} chars from PDF '{file_name}' with {MODEL} in one pass ({source})"
+        )
         return text
     except Exception as exc:
-        audit.failure(f"Failed to transcribe PDF '{file_name}' with {MODEL}", exc)
+        audit.failure(f"Failed to cleanse PDF '{file_name}' with {MODEL}", exc)
         raise
 
 
@@ -350,10 +394,14 @@ def extract_pdf_text(
     file_name: str,
     pdf_bytes: bytes,
     gcs_uri: str,
-) -> str:
-    """Sub-logic: choose the best PDF extractor and fall back when the text layer is missing."""
+) -> tuple[str, bool]:
+    """Return PDF text plus whether it is already cleansed.
+
+    PyMuPDF output still needs the normal cleansing call. The multimodal path does OCR and
+    cleansing together, so its output must not be sent to the model a second time.
+    """
     if PDF_EXTRACTION_MODE == "multimodal":
-        return extract_text_with_multimodal(client, audit, file_name, pdf_bytes, gcs_uri)
+        return clean_pdf_with_multimodal(client, audit, file_name, pdf_bytes, gcs_uri), True
 
     if PDF_EXTRACTION_MODE == "pymupdf":
         text, pages = extract_text_with_pymupdf(pdf_bytes, file_name, audit)
@@ -363,7 +411,7 @@ def extract_pdf_text(
                 "or multimodal to read scanned PDFs"
             )
         audit.info(f"Extracted {len(text.strip())} chars from PDF '{file_name}' with PyMuPDF ({pages} pages)")
-        return text
+        return text, False
 
     # hybrid (default): PyMuPDF is exact and free, so use it when the PDF has a real text layer.
     try:
@@ -382,7 +430,7 @@ def extract_pdf_text(
             f"Extracted {len(stripped)} chars from PDF '{file_name}' with PyMuPDF "
             f"({pages} pages, {chars_per_page:.0f} chars/page)"
         )
-        return text
+        return text, False
 
     if pages and stripped:
         reason = f"has only {chars_per_page:.0f} chars/page (likely a scan or image-only PDF)"
@@ -390,8 +438,8 @@ def extract_pdf_text(
         reason = "has no text layer (scanned or image-only PDF)"
     else:
         reason = "could not be parsed locally"
-    audit.warning(f"PDF '{file_name}' {reason}; falling back to {MODEL} multimodal extraction")
-    return extract_text_with_multimodal(client, audit, file_name, pdf_bytes, gcs_uri)
+    audit.warning(f"PDF '{file_name}' {reason}; falling back to {MODEL} OCR + cleansing")
+    return clean_pdf_with_multimodal(client, audit, file_name, pdf_bytes, gcs_uri), True
 
 
 def process_gcs_file(
@@ -407,16 +455,17 @@ def process_gcs_file(
         blob = input_bucket.blob(file_name)
         if file_name.lower().endswith(".pdf"):
             pdf_bytes = blob.download_as_bytes()
-            raw_text = extract_pdf_text(
+            pdf_text, already_cleaned = extract_pdf_text(
                 client,
                 audit,
                 file_name,
                 pdf_bytes,
                 f"gs://{INPUT_BUCKET}/{file_name}",
             )
+            cleaned = pdf_text if already_cleaned else clean_text(client, audit, file_name, pdf_text)
         else:
             raw_text = blob.download_as_text(encoding="utf-8")
-        cleaned = clean_text(client, audit, file_name, raw_text)
+            cleaned = clean_text(client, audit, file_name, raw_text)
         output_bucket.blob(file_name).upload_from_string(
             cleaned, content_type="text/plain; charset=utf-8"
         )
@@ -451,8 +500,24 @@ def run_pipeline(audit: AuditLog) -> int:
         return 1
 
     counts = {"processed": 0, "failed": 0}
-    for raw_file in raw_files:
-        counts[process_gcs_file(client, audit, input_bucket, output_bucket, raw_file)] += 1
+    if raw_files:
+        workers = min(MAX_WORKERS, len(raw_files))
+        audit.info(f"Processing {len(raw_files)} file(s) with {workers} worker(s)")
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = {
+                executor.submit(
+                    process_gcs_file, client, audit, input_bucket, output_bucket, raw_file
+                ): raw_file
+                for raw_file in raw_files
+            }
+            for future in as_completed(futures):
+                raw_file = futures[future]
+                try:
+                    outcome = future.result()
+                except Exception as exc:
+                    audit.failure(f"Unhandled error while processing file '{raw_file}'", exc)
+                    outcome = "failed"
+                counts[outcome] += 1
 
     duration = time.perf_counter() - started
     summary = (
